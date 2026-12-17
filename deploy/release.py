@@ -91,6 +91,29 @@ def build(commit, folder):
         print(json.dumps({"commit": commit, "digest": digest, "tests": "passed", "status": "published"}), flush=True)
 
 
+PG_CA_NAME = "arna-pg-vps-ca-20261215"
+PG_CA_PATH = "/run/secrets/arna_pg_vps_ca"
+PG_HOST = "pg-prod.arnatech.internal"
+PG_RELAY = "172.18.0.1"
+PG_BINDING = {"POSTGRES_HOST": PG_HOST, "POSTGRES_PORT": "15432",
+              "POSTGRES_DB": "eda_db", "POSTGRES_USER": "arna_clockin_runtime"}
+PG_CHECK = (
+    'from django.db import connection; cursor=connection.cursor(); '
+    'cursor.execute("SELECT ssl AND NOT pg_is_in_recovery() FROM pg_stat_ssl WHERE pid=pg_backend_pid()"); '
+    'assert cursor.fetchone() == (True,), "Clockin PostgreSQL TLS primary gate failed"'
+)
+
+
+def postgres_ca(container):
+    configs = [item for item in (container.get("Configs") or [])
+               if item.get("File", {}).get("Name") == PG_CA_PATH]
+    if (len(configs) != 1 or configs[0].get("ConfigName") != PG_CA_NAME
+            or not configs[0].get("ConfigID") or configs[0]["File"].get("Mode") != 0o444
+            or f"{PG_RELAY} {PG_HOST}" not in (container.get("Hosts") or [])):
+        raise RuntimeError("Clockin lacks the approved PostgreSQL CA or relay")
+    return configs[0]
+
+
 def roll(commit, folder):
     record = json.loads((folder / "release.json").read_text())
     if record["commit"] != commit or record["tests"] != "passed":
@@ -106,8 +129,13 @@ def roll(commit, folder):
         runtime = json.loads(run(["docker", "exec", running[0], "cat", "/run/secrets/clockin_runtime"]))
     if not runtime.get("SECRET_KEY") or not all(runtime.get(key) for key in ("POSTGRES_HOST", "POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD")):
         raise RuntimeError("Existing full Clockin runtime configuration is incomplete")
+    if any(runtime.get(key) != value for key, value in PG_BINDING.items()):
+        raise RuntimeError("Clockin runtime does not use the approved PostgreSQL binding")
     if runtime.get("USE_POSTGRES", "").lower() != "true":
         raise RuntimeError("Review persistent SQLite storage before rolling Clockin")
+    ca = postgres_ca(cs)
+    runtime.update(PGHOSTADDR=PG_RELAY, PGSSLMODE="verify-full", PGSSLROOTCERT=PG_CA_PATH)
+    record["postgres_ca"] = ca
     keypath = runtime.get("SSO_PUBLIC_KEY_PATH", "public.pem")
     if not keypath.startswith("/"):
         keypath = "/usr/src/app/" + keypath
@@ -121,12 +149,15 @@ def roll(commit, folder):
     run(["docker", "secret", "create", secrets["runtime"], "-"], input=json.dumps(runtime))
     run(["docker", "secret", "create", secrets["public"], "-"], input=public_key)
     options = ["--network", "production", "--env", "CLOCKIN_RUNTIME_SECRET_PATH=/run/secrets/clockin_runtime",
+               "--config", f'source={ca["ConfigName"]},target={PG_CA_PATH},mode=0444',
+               "--host", f"{PG_HOST}:{PG_RELAY}",
                "--secret", "source=" + secrets["runtime"] + ",target=clockin_runtime,mode=0400",
                "--secret", "source=" + secrets["public"] + ",target=clockin_sso_public,mode=0400"]
     migration = "clockin-migrate-" + suffix
     try:
         run(["docker", "service", "create", "--detach=true", "--name", migration, "--restart-condition", "none",
-             "--entrypoint", "python", *options, record["digest"], "manage.py", "migrate", "--noinput"])
+             "--entrypoint", "python", *options, record["digest"], "manage.py", "shell", "-c",
+             PG_CHECK + '; from django.core.management import call_command; call_command("migrate", interactive=False)'])
         wait_task(migration)
         record["migration"] = "complete_exit_0"
         save(folder / "release.json", record)
@@ -176,6 +207,9 @@ def verify(commit, folder):
         raise RuntimeError("Clockin rollout did not converge")
     if live["Spec"]["TaskTemplate"]["ContainerSpec"]["Image"] != record["digest"]:
         raise RuntimeError("Wrong Clockin digest")
+    if postgres_ca(live["Spec"]["TaskTemplate"]["ContainerSpec"]) != record.get("postgres_ca"):
+        raise RuntimeError("Clockin runtime PostgreSQL CA differs from the migration task")
+    run(["docker", "exec", running[0], "python", "manage.py", "shell", "-c", PG_CHECK])
     from urllib.request import urlopen
     with urlopen("https://clockin.arnatech.id/health/ready", timeout=15) as response:
         if response.status != 200:

@@ -18,8 +18,12 @@ class ReleaseTests(unittest.TestCase):
         self.folder = Path(self.temp.name)
         self.sha = "a"*40
         release.save(self.folder / "release.json", {"commit": self.sha, "tests": "passed", "digest": "synthetic-digest"})
-        self.cs = {"Image": "old-digest", "Env": ["SECRET_KEY=synthetic", "USE_POSTGRES=True", "POSTGRES_HOST=synthetic",
-            "POSTGRES_DB=synthetic", "POSTGRES_USER=synthetic", "POSTGRES_PASSWORD=synthetic"]}
+        self.cs = {"Image": "old-digest",
+                   "Env": ["SECRET_KEY=synthetic", "USE_POSTGRES=True", "POSTGRES_PASSWORD=synthetic",
+                           *(f"{key}={value}" for key, value in release.PG_BINDING.items())],
+                   "Hosts": [f"{release.PG_RELAY} {release.PG_HOST}"],
+                   "Configs": [{"ConfigName": release.PG_CA_NAME, "ConfigID": "test-ca",
+                                "File": {"Name": release.PG_CA_PATH, "Mode": 0o444}}]}
         self.old = {"Spec": {"TaskTemplate": {"ContainerSpec": self.cs}}}
 
     def docker(self, args, **kwargs):
@@ -59,3 +63,16 @@ class ReleaseTests(unittest.TestCase):
                       if call.args[0][:3] == ["docker", "secret", "create"] and "runtime" in call.args[0][3])
         self.assertEqual(config["POSTGRES_PASSWORD"], "synthetic")
         self.assertEqual(config["DEBUG"], "False")
+        self.assertEqual(config["PGSSLMODE"], "verify-full")
+        migration = next(call.args[0] for call in run.call_args_list
+                         if call.args[0][:3] == ["docker", "service", "create"])
+        self.assertIn(f"source={release.PG_CA_NAME},target={release.PG_CA_PATH},mode=0444", migration)
+        self.assertIn(f"{release.PG_HOST}:{release.PG_RELAY}", migration)
+
+    def test_missing_postgres_ca_stops_before_creating_secrets(self):
+        self.cs["Configs"] = []
+        with patch.object(release, "service", return_value=self.old), patch.object(release, "containers", return_value=["old"]), \
+             patch.object(release, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "PostgreSQL CA"):
+                release.roll(self.sha, self.folder)
+        run.assert_not_called()
